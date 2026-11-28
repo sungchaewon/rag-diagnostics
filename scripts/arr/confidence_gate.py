@@ -34,6 +34,7 @@ from router_common import load_action_scores  # noqa: E402
 
 SIGNALS = ["p_true", "logprob_mean"]
 FRACTIONS = np.round(np.arange(0.05, 1.0001, 0.05), 2)
+CURVE_BUDGETS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
 
 def admit_lowest(conf, sel_p, qids, k):
@@ -100,9 +101,17 @@ def main():
     vecs.update({f"{s} gate, matched budget": [] for s in SIGNALS})
     vecs.update({f"{s} gate, CV threshold": [] for s in SIGNALS})
     rates = {k: [] for k in vecs}
+    curve = {}  # (budget, policy) -> per-seed correctness vectors
     for seed in seeds:
         gate_p, sel_p = trmod.oof_two_stage(df, id_col, "logreg", harm_weight=args.fixed_hw, seed=seed)
         dec = trmod.two_stage_decide(gate_p, sel_p, args.fixed_thr)
+        # Budget sweep: admit the top-k questions by each gate's ranking, same selector.
+        rankings = {"router gate": {q: -gate_p[q] for q in qids}}
+        rankings.update({f"{s} gate": dict(zip(qids, df[s])) for s in SIGNALS})
+        for frac in CURVE_BUDGETS:
+            k = int(round(frac * n))
+            for name, conf in rankings.items():
+                curve.setdefault((frac, name), []).append(correct_vec(admit_lowest(conf, sel_p, qids, k), scores, qids))
         k = sum(a != "baseline" for a in dec.values())
         runs = {"router": dec}
         for s in SIGNALS:
@@ -137,6 +146,18 @@ def main():
         rows.append(row)
     res = pd.DataFrame(rows)
     res.to_csv(out / "confidence_gate.csv", index=False)
+
+    crow = []
+    for frac in CURVE_BUDGETS:
+        r = curve[(frac, "router gate")]
+        row = {"budget": frac, "router_gate_em": float(np.mean(r))}
+        for s in SIGNALS:
+            c = compare("router vs conf", r, curve[(frac, f"{s} gate")], args.bootstrap)
+            row.update({f"{s}_gate_em": float(np.mean(curve[(frac, f"{s} gate")])),
+                        f"router_minus_{s}_pp": c["gain_pp"], f"router_minus_{s}_ci": (round(c["ci_lo_pp"], 2), round(c["ci_hi_pp"], 2))})
+        crow.append(row)
+    curve_df = pd.DataFrame(crow)
+    curve_df.to_csv(out / "budget_curve.csv", index=False)
     summary = {"n": n, "best_uniform": best, "best_uniform_em": float(uni[best].mean()),
                "answer_match_rate": float(df["answer_match"].mean()), "auroc_baseline_correct": auroc,
                "fixed_hw": args.fixed_hw, "fixed_thr": args.fixed_thr, "seeds": seeds}
@@ -145,6 +166,8 @@ def main():
         print(f"n={n}  best uniform {best} EM {uni[best].mean():.4f}  regenerated-answer match {df['answer_match'].mean():.1%}")
         print(f"AUROC for baseline correctness: {json.dumps({k: round(v, 3) for k, v in auroc.items()})}")
         print(res.to_string(index=False))
+        print("\n== budget sweep (same selector; gates differ only in which questions they admit) ==")
+        print(curve_df.to_string(index=False))
     print(f"\nwrote {out}")
 
 
